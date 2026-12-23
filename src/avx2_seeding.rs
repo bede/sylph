@@ -1,4 +1,5 @@
 use std::arch::x86_64::*;
+use crate::seeding::{fmh_seeds, fmh_seeds_positions};
 use crate::types::*;
 
 #[inline]
@@ -31,17 +32,14 @@ pub unsafe fn mm_hash256(kmer: __m256i) -> __m256i {
 
 #[target_feature(enable = "avx2")]
 pub unsafe fn extract_markers_avx2(string: &[u8], kmer_vec: &mut Vec<u64>, c: usize, k: usize) {
-    if string.len() < k {
-        return;
+    if string.len() < k + 3 {
+        return fmh_seeds(string, kmer_vec, c, k);
     }
     let len = (string.len() - k + 1) / 4;
     let string1 = &string[0..len + k - 1];
     let string2 = &string[len..2 * len + k - 1];
     let string3 = &string[2 * len..3 * len + k - 1];
     let string4 = &string[3 * len..4 * len + k - 1];
-    if string.len() < k+1{
-        return;
-    }
 
     let use_40 = if 2 * (k - 1) == 40 {
         true
@@ -145,21 +143,20 @@ pub unsafe fn extract_markers_avx2(string: &[u8], kmer_vec: &mut Vec<u64>, c: us
             kmer_vec.push(v4 as u64);
         }
     }
+
+    fmh_seeds(&string[4 * len..], kmer_vec, c, k);
 }
 
 #[target_feature(enable = "avx2")]
 pub unsafe fn extract_markers_avx2_positions(string: &[u8], kmer_vec: &mut Vec<(usize, usize,u64)>, c: usize, k: usize, contig_number: usize) {
-    if string.len() < k {
-        return;
+    if string.len() < k + 3 {
+        return fmh_seeds_positions(string, kmer_vec, c, k, contig_number);
     }
     let len = (string.len() - k + 1) / 4;
     let string1 = &string[0..len + k - 1];
     let string2 = &string[len..2 * len + k - 1];
     let string3 = &string[2 * len..3 * len + k - 1];
     let string4 = &string[3 * len..4 * len + k - 1];
-    if string.len() < 2 * k {
-        return;
-    }
 
     let use_40 = if 2 * (k - 1) == 40 {
         true
@@ -261,6 +258,48 @@ pub unsafe fn extract_markers_avx2_positions(string: &[u8], kmer_vec: &mut Vec<(
         }
         if v4 < threshold_marker {
             kmer_vec.push((contig_number, 3*len + i, v4 as u64));
+        }
+    }
+
+    let tail_start = 4 * len;
+    let first_tail_marker = kmer_vec.len();
+    fmh_seeds_positions(&string[tail_start..], kmer_vec, c, k, contig_number);
+    for (_, position, _) in &mut kmer_vec[first_tail_marker..] {
+        *position += tail_start;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extraction_matches_scalar_at_read_and_contig_ends() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+
+        let bases = b"ACGTTGCACGTTGCACGTTGCACGTTGCACGTTGCATCGTGCAAGCTTACGAGTCTACGATGCTAACGCTCG";
+        for k in [21, 31] {
+            for c in [1, 7] {
+                for seq_len in k - 1..=bases.len() {
+                    let seq = &bases[..seq_len];
+                    let mut scalar = Vec::new();
+                    let mut avx2 = Vec::new();
+                    fmh_seeds(seq, &mut scalar, c, k);
+                    unsafe { extract_markers_avx2(seq, &mut avx2, c, k) };
+                    scalar.sort_unstable();
+                    avx2.sort_unstable();
+                    assert_eq!(avx2, scalar, "k={k}, c={c}, len={seq_len}");
+
+                    let mut scalar = vec![(0, 10, 123)];
+                    let mut avx2 = scalar.clone();
+                    fmh_seeds_positions(seq, &mut scalar, c, k, 1);
+                    unsafe { extract_markers_avx2_positions(seq, &mut avx2, c, k, 1) };
+                    avx2.sort_unstable();
+                    assert_eq!(avx2, scalar, "k={k}, c={c}, len={seq_len}");
+                }
+            }
         }
     }
 }
